@@ -51,9 +51,14 @@
  *
  *		Version 1.2.6, May 2026
  *	- treat dedup format 0x0103 like 0x0102 (seen on Windows Server 2019)
+ *
+ *		Version 1.2.7, Dec 2026
+ *	- support multi-partition (>1 GiB up to 1 TiB) dedup 0x0103 files
+ *	- replace MAXSMAP=512 sliding window with full stream map load + 4-slot thread-safe LRU cache
+ *	- use O(log N) binary search in dedup_get_data() and O(N) size check in dedup103_crc_span()
  */
 
-#define DEDUP_VERSION "1.2.6"
+#define DEDUP_VERSION "1.2.7"
 
 #include "config.h"
 
@@ -90,14 +95,16 @@
 #include <ntfs-3g/security.h>
 #include <ntfs-3g/plugin.h>
 #include <ntfs-3g/misc.h>
+#include <pthread.h>
 
 #define CKHR_MAGIC const_cpu_to_le32(0x72686b43) /* "Ckhr" */
 #define SMAP_MAGIC const_cpu_to_le32(0x70616d53) /* "Smap" */
 #define CTHR_MAGIC const_cpu_to_le32(0x72687443) /* "Cthr" */
 #define RRTL_MAGIC const_cpu_to_le32(0x6c747252) /* "Rrtl" */
 
-#define MAXMEM 0x20000 /* Max buffer size */
-#define MAXSMAP 512 /* Max smap chunk cnt (MAXSMAP*64 + 0x68 < MAXMEM) */
+#define MAXMEM 0x40000 /* Max chunk decompression buffer size (256 KiB) */
+#define MAXSMAP_BYTES (16 * 1024 * 1024) /* Max stream map size per partition (16 MiB) */
+#define SMAP_CACHE_SLOTS 4
 #define MAXPATHSTORE 256 /* The real limit is less than 120 */
 #define MAXFILESTORE 32 /* The real limit is 21 */
 
@@ -328,57 +335,6 @@ static le32 crc32(const u8 *b, int n)
 }
 
 /*
- *		Fetch a smap when it is not in the initial list.
- *
- *	Owing to the limit set on buffer allocation, we may have to
- *	split big arrays of smaps. This function reuses the buffer
- *	while looking for the needed smap.
- */
-
-static int dedup_fetch_further(ntfs_attr *na_stream, char *buf_stream,
-				u32 offset_stream, off_t offset, int smap_cnt)
-{
-	struct DEDUP_CKHR_STREAM *ckhr_stream;
-	struct DEDUP_SMAP *smap_stream;
-	struct DEDUP_SMAP_ENTRY *smap_entry;
-	int offset_entries;
-	int first_smap;
-	int more_smaps;
-	int r;
-	BOOL ok;
-
-	ckhr_stream = (struct DEDUP_CKHR_STREAM*)buf_stream;
-	smap_stream = (struct DEDUP_SMAP*)&buf_stream[0x68];
-	smap_entry = &smap_stream->entry[MAXSMAP - 1];
-	first_smap = 0;
-	if (offset >= (off_t)le64_to_cpu(smap_entry->data_end)) {
-		do {
-			/*
-			 * entry[MAXSMAP - 1] is read again as entry[0],
-			 * so that the needed entry is not the first one
-			 */
-			first_smap += MAXSMAP - 1;
-			more_smaps = smap_cnt - first_smap;
-			if (more_smaps > MAXSMAP)
-				more_smaps = MAXSMAP;
-			offset_entries = sizeof(struct DEDUP_CKHR_STREAM)
-					+ offsetof(struct DEDUP_SMAP, entry);
-			r = ntfs_attr_pread(na_stream,
-				first_smap*sizeof(struct DEDUP_SMAP_ENTRY)
-					+ offset_stream + offset_entries,
-				more_smaps*sizeof(struct DEDUP_SMAP_ENTRY),
-				buf_stream + offset_entries);
-			ok = ((first_smap + more_smaps) >= smap_cnt)
-				|| (more_smaps < MAXSMAP)
-				|| ((off_t)le64_to_cpu(smap_entry->data_end)
-					> offset);
-		} while (!ok);
-	} else
-		ok = TRUE;
-	return (ok);
-}
-
-/*
  *		Lookup a stream file in Stream directory
  *
  *	The full name of the stream is not known, a part of it is an
@@ -551,16 +507,115 @@ static u32 search_index_stream(ntfs_attr *na, const le32 num)
 }
 
 /*
- *		Fetch the ckhr and smap which describe the needed chunk.
- *
- *	First try direct access to offset recorded in the reparse entry.
- *	If it fails, try indexed search.
- *	Apparently when a file is created, its reparse entry points at
- *	the correct offset and the offset is not recorded in the index.
- *	When the file is updated, a new index entry is inserted, but
- *	the reparse entry is not, so an index search is required.
- *
- *	Returns TRUE is the smap is found.
+ *		Thread-safe 4-slot LRU cache for Stream Map buffers.
+ *		Stores pure byte buffers (no ntfs_inode/ntfs_attr pointers).
+ */
+struct dedup_smap_cache_slot {
+	ntfs_volume *vol;
+	char guid[37];
+	u32 id;
+	u32 num;
+	u32 size_smap;
+	u8 digest[16];
+	u64 lru_tick;
+	int refcnt;
+	char *buf_stream;
+};
+
+static pthread_mutex_t smap_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct dedup_smap_cache_slot smap_cache[SMAP_CACHE_SLOTS];
+static u64 smap_cache_clock = 0;
+
+static char *smap_cache_acquire(ntfs_volume *vol, const char *guid,
+				const struct DEDUP_REPARSE_ENTRY *reparse_entry)
+{
+	u32 id = le32_to_cpu(reparse_entry->id);
+	u32 num = le32_to_cpu(reparse_entry->num);
+	u32 size_smap = le32_to_cpu(reparse_entry->size_smap);
+	char *found = (char*)NULL;
+	int i;
+
+	pthread_mutex_lock(&smap_cache_lock);
+	for (i = 0; i < SMAP_CACHE_SLOTS; i++) {
+		struct dedup_smap_cache_slot *s = &smap_cache[i];
+		if (s->buf_stream
+		    && s->vol == vol
+		    && s->id == id
+		    && s->num == num
+		    && s->size_smap == size_smap
+		    && !memcmp(s->digest, reparse_entry->digest, 16)
+		    && !strcmp(s->guid, guid)) {
+			s->refcnt++;
+			s->lru_tick = ++smap_cache_clock;
+			found = s->buf_stream;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&smap_cache_lock);
+	return found;
+}
+
+static void smap_cache_insert_and_pin(ntfs_volume *vol, const char *guid,
+				const struct DEDUP_REPARSE_ENTRY *reparse_entry,
+				char *buf_stream)
+{
+	int victim = -1;
+	u64 best_tick = ~(u64)0;
+	int i;
+
+	pthread_mutex_lock(&smap_cache_lock);
+	for (i = 0; i < SMAP_CACHE_SLOTS; i++) {
+		struct dedup_smap_cache_slot *s = &smap_cache[i];
+		if (!s->buf_stream) {
+			victim = i;
+			break;
+		}
+		if (s->refcnt == 0 && s->lru_tick < best_tick) {
+			best_tick = s->lru_tick;
+			victim = i;
+		}
+	}
+	if (victim >= 0) {
+		struct dedup_smap_cache_slot *s = &smap_cache[victim];
+		if (s->buf_stream)
+			free(s->buf_stream);
+		s->vol = vol;
+		strncpy(s->guid, guid, sizeof(s->guid) - 1);
+		s->guid[sizeof(s->guid) - 1] = '\0';
+		s->id = le32_to_cpu(reparse_entry->id);
+		s->num = le32_to_cpu(reparse_entry->num);
+		s->size_smap = le32_to_cpu(reparse_entry->size_smap);
+		memcpy(s->digest, reparse_entry->digest, 16);
+		s->lru_tick = ++smap_cache_clock;
+		s->refcnt = 1;
+		s->buf_stream = buf_stream;
+	}
+	pthread_mutex_unlock(&smap_cache_lock);
+}
+
+static void dedup_release_stream(char *buf_stream)
+{
+	BOOL in_cache = FALSE;
+	int i;
+
+	if (!buf_stream)
+		return;
+	pthread_mutex_lock(&smap_cache_lock);
+	for (i = 0; i < SMAP_CACHE_SLOTS; i++) {
+		if (smap_cache[i].buf_stream == buf_stream) {
+			if (smap_cache[i].refcnt > 0)
+				smap_cache[i].refcnt--;
+			in_cache = TRUE;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&smap_cache_lock);
+	if (!in_cache)
+		free(buf_stream);
+}
+
+/*
+ *		Fetch the full ckhr and smap for a reparse partition entry.
  */
 static BOOL dedup_fetch_ckhr(ntfs_inode *ni_stream,
 			const struct DEDUP_REPARSE_ENTRY *reparse_entry,
@@ -571,52 +626,43 @@ static BOOL dedup_fetch_ckhr(ntfs_inode *ni_stream,
 	u32 offset_stream;
 	struct DEDUP_CKHR_STREAM *ckhr_stream;
 	struct DEDUP_SMAP *smap_stream;
-	int smap_cnt;
 	int r;
 	BOOL ok;
 
+	ok = FALSE;
 	na_stream = ntfs_attr_open(ni_stream, AT_DATA, (ntfschar*)NULL, 0);
 	if (na_stream) {
-		ok = FALSE;
 		ckhr_stream = (struct DEDUP_CKHR_STREAM*)buf_stream;
 		smap_stream = (struct DEDUP_SMAP*)&buf_stream[0x68];
 		offset_stream = le32_to_cpu(reparse_entry->offset);
-		r = ntfs_attr_pread(na_stream, offset_stream,
+		r = ntfs_attr_pread(na_stream, (s64)offset_stream,
 						size_stream, buf_stream);
 		if ((r == (int)size_stream)
 		    && (ckhr_stream->magic == CKHR_MAGIC)
 		    && (ckhr_stream->payload_size == reparse_entry->size_smap)
-		    && !memcmp(ckhr_stream->digest, reparse_entry->digest,16)
-		    && (smap_stream->magic == SMAP_MAGIC))
+		    && !memcmp(ckhr_stream->digest, reparse_entry->digest, 16)
+		    && (smap_stream->magic == SMAP_MAGIC)) {
 			ok = TRUE;
-		else {
+		} else {
 			offset_stream = search_index_stream(na_stream,
 						reparse_entry->num);
-			r = ntfs_attr_pread(na_stream,
-						offset_stream,
+			if (offset_stream) {
+				r = ntfs_attr_pread(na_stream,
+						(s64)offset_stream,
 						size_stream, buf_stream);
-			if ((r == (int)size_stream)
-			    && (ckhr_stream->magic == CKHR_MAGIC)
-			    && (ckhr_stream->payload_size
-					== reparse_entry->size_smap)
-			    && !memcmp(ckhr_stream->digest,
-					reparse_entry->digest,16)
-			    && (smap_stream->magic == SMAP_MAGIC)) {
-				ok = TRUE;
+				if ((r == (int)size_stream)
+				    && (ckhr_stream->magic == CKHR_MAGIC)
+				    && (ckhr_stream->payload_size
+						== reparse_entry->size_smap)
+				    && !memcmp(ckhr_stream->digest,
+						reparse_entry->digest, 16)
+				    && (smap_stream->magic == SMAP_MAGIC)) {
+					ok = TRUE;
+				}
 			}
 		}
-		if (ok) {
-			smap_cnt = le32_to_cpu(reparse_entry->size_smap)
-				/sizeof(struct DEDUP_SMAP_ENTRY);
-			if (smap_cnt > MAXSMAP) {
-				ok = dedup_fetch_further(na_stream, buf_stream,
-							offset_stream,
-							offset, smap_cnt);
-			}
-		} else {
-			ntfs_log_error("Bad stream"
-				" for offset 0x%llx"
-				" in Stream %lld\n",
+		if (!ok) {
+			ntfs_log_error("Bad stream for offset 0x%llx in Stream %lld\n",
 				(long long)offset,
 				(long long)ni_stream->mft_no);
 		}
@@ -625,15 +671,9 @@ static BOOL dedup_fetch_ckhr(ntfs_inode *ni_stream,
 	return (ok);
 }
 
-
 /*
- *		Fetch a Stream and the smap which describes the needed chunk.
- *
- *	Returns a buffer containing the Stream header (Ckhr) and a set of
- *	smaps (at least the one starting at the requested offset).
- *	Returns NULL if the needed smap could not be found.
+ *		Fetch a Stream and the full smap array for a partition entry.
  */
-
 static char *dedup_fetch_stream(ntfs_volume *vol, const char *guid,
 			const struct DEDUP_REPARSE_ENTRY *reparse_entry,
 			off_t offset)
@@ -643,31 +683,29 @@ static char *dedup_fetch_stream(ntfs_volume *vol, const char *guid,
 	char *buf_stream;
 	ntfs_inode *dirni_stream;
 	ntfs_inode *ni_stream;
+	u32 raw_smap_size;
 	u32 size_stream;
-	int smap_cnt;
 	BOOL ok;
 
-	ok = FALSE;
+	buf_stream = smap_cache_acquire(vol, guid, reparse_entry);
+	if (buf_stream)
+		return buf_stream;
 
-	if ((le32_to_cpu(reparse_entry->size_smap) - 8)
-			% sizeof(struct DEDUP_SMAP_ENTRY)) {
-		ntfs_log_error("Not an integral count of Smap entries"
-				" (size %ld)\n",
-				(long)le32_to_cpu(reparse_entry->size_smap));
+	ok = FALSE;
+	raw_smap_size = le32_to_cpu(reparse_entry->size_smap);
+	if (raw_smap_size < offsetof(struct DEDUP_SMAP, entry)
+	    || raw_smap_size > MAXSMAP_BYTES) {
+		ntfs_log_error("Invalid Smap size %lu\n", (unsigned long)raw_smap_size);
+		return (char*)NULL;
 	}
-	smap_cnt = le32_to_cpu(reparse_entry->size_smap)
-			/sizeof(struct DEDUP_SMAP_ENTRY);
-	if (smap_cnt <= MAXSMAP) {
-		size_stream = le32_to_cpu(reparse_entry->size_smap)
-				+ sizeof(struct DEDUP_CKHR_STREAM);
-	} else {
-		size_stream = MAXSMAP*sizeof(struct DEDUP_SMAP_ENTRY)
-				+ sizeof(struct DEDUP_CKHR_STREAM)
-				+ offsetof(struct DEDUP_SMAP, entry);
+	if ((raw_smap_size - 8) % sizeof(struct DEDUP_SMAP_ENTRY)) {
+		ntfs_log_error("Not an integral count of Smap entries (size %ld)\n",
+				(long)raw_smap_size);
 	}
-	buf_stream = (char*)malloc_maxed(size_stream,__LINE__);
+	size_stream = raw_smap_size + sizeof(struct DEDUP_CKHR_STREAM);
+	buf_stream = (char*)ntfs_malloc(size_stream);
 	if (buf_stream) {
-		snprintf(path,MAXPATHSTORE,
+		snprintf(path, MAXPATHSTORE,
 				"%s/%s/%s/{%s}.ddp/%s",
 				"System Volume Information",
 				"Dedup",
@@ -675,7 +713,7 @@ static char *dedup_fetch_stream(ntfs_volume *vol, const char *guid,
 				guid,
 				"Stream");
 		dirni_stream = ntfs_pathname_to_inode(vol,
-				(ntfs_inode*)NULL,path);
+				(ntfs_inode*)NULL, path);
 		ni_stream = (ntfs_inode*)NULL;
 		if (dirni_stream) {
 			ni_stream = dedup_lookup_name(dirni_stream,
@@ -688,14 +726,15 @@ static char *dedup_fetch_stream(ntfs_volume *vol, const char *guid,
 				buf_stream, size_stream, offset);
 			ntfs_inode_close(ni_stream);
 		} else {
-			ntfs_log_error("Failed to open a dedup stream"
-				" %08lx.*.ccc in directory %s\n",
+			ntfs_log_error("Failed to open a dedup stream %08lx.*.ccc in directory %s\n",
 				(long)le32_to_cpu(reparse_entry->id), path);
 		}
 	}
 	if (!ok) {
 		free(buf_stream);
 		buf_stream = (char*)NULL;
+	} else {
+		smap_cache_insert_and_pin(vol, guid, reparse_entry, buf_stream);
 	}
 	return (buf_stream);
 }
@@ -722,7 +761,7 @@ static int dedup_pread_data(ntfs_attr *na_data, off_t offset, u32 data_offset,
 	int res;
 
 	res = -1;
-	r = ntfs_attr_pread(na_data, data_offset,
+	r = ntfs_attr_pread(na_data, (s64)data_offset,
 				sizeof(struct DEDUP_CKHR_DATA), &ckhr_data);
 	if ((r == sizeof(struct DEDUP_CKHR_DATA))
 	    && (ckhr_data.magic == CKHR_MAGIC)
@@ -734,8 +773,8 @@ static int dedup_pread_data(ntfs_attr *na_data, off_t offset, u32 data_offset,
 			if (read_size > size)
 				read_size = size;
 			r = ntfs_attr_pread(na_data,
-				data_offset + sizeof(struct DEDUP_CKHR_DATA)
-					+ offset, read_size, buf);
+				(s64)data_offset + (s64)sizeof(struct DEDUP_CKHR_DATA)
+					+ (s64)offset, read_size, buf);
 			if (r == (int)read_size)
 				res = read_size;
 		} else {
@@ -955,13 +994,14 @@ static s32 dedup_pread_compressed(ntfs_attr *na_data, off_t offset,
 			 * than the uncompressed block, by truncating the
 			 * requested size to the end of current block.
 			 */
-			decomp_size = size + offset;
-			want_size = size;
-			if ((decomp_size + previous_end)
+			if (((u64)size + (u64)offset + previous_end)
 					> le64_to_cpu(smap_entry->data_end)) {
-				decomp_size = le64_to_cpu(smap_entry->data_end)
-					- previous_end;
-				want_size = decomp_size - offset;
+				decomp_size = (u32)(le64_to_cpu(smap_entry->data_end)
+					- previous_end);
+				want_size = decomp_size - (u32)offset;
+			} else {
+				decomp_size = (u32)(size + offset);
+				want_size = (u32)size;
 			}
 			buf_decomp = (char*)malloc_maxed(decomp_size,__LINE__);
 			if (buf_decomp) {
@@ -1027,21 +1067,23 @@ static int dedup_get_data(ntfs_inode *ni, char *buf, off_t offset, size_t size,
 	 * Locate the first entry whose data_end is
 	 * greater than wanted offset.
 	 */
-	k = 0;
-	got = 0;
-	previous_end = part_begin;
-	smap_entry = smap_stream->entry;
-	if (smap_cnt <= MAXSMAP)
-		smaps_available = smap_cnt;
-	else
-		smaps_available = MAXSMAP;
-	while ((k < smaps_available)
-	    && (le64_to_cpu(smap_entry->data_end)
-			 <= (u64)(offset + total))) {
-		previous_end = le64_to_cpu(smap_entry->data_end);
-		smap_entry++;
-		k++;
+	{
+		int lo = 0;
+		int hi = smap_cnt;
+		u64 target_off = (u64)offset + total;
+		while (lo < hi) {
+			int mid = lo + ((hi - lo) >> 1);
+			if (le64_to_cpu(smap_stream->entry[mid].data_end) <= target_off)
+				lo = mid + 1;
+			else
+				hi = mid;
 		}
+		k = lo;
+	}
+	smaps_available = smap_cnt;
+	previous_end = (k == 0) ? part_begin
+		: le64_to_cpu(smap_stream->entry[k - 1].data_end);
+	smap_entry = &smap_stream->entry[k];
 	if (k < smaps_available) {
 		data_offset = le32_to_cpu(smap_entry->offset);
 		data_end = le64_to_cpu(smap_entry->data_end);
@@ -1129,7 +1171,7 @@ static s32 dedup_read_from_entry(ntfs_inode *ni, const char *guid,
 				if (!total)
 					res = got;
 		} while ((got > 0) && (total < size));
-		free(buf_stream);
+		dedup_release_stream(buf_stream);
 	}
 	return (res);
 }
@@ -1256,10 +1298,14 @@ static int dedup_read_long(ntfs_inode *ni, const REPARSE_POINT *reparse,
 						(long long)ni->mft_no);
 					got = -EOPNOTSUPP;
 				} else {
+					size_t req_size = size - total;
+					u64 cur_off = (u64)offset + total;
+					if ((u64)req_size > (part_end - cur_off))
+						req_size = (size_t)(part_end - cur_off);
 					got = dedup_read_from_entry(ni, guid,
 						reparse_entry,
-						buf + total, size - total,
-						offset + total);
+						buf + total, req_size,
+						(off_t)cur_off);
 				}
 			}
 			if (got > 0) {
@@ -1292,7 +1338,6 @@ static int dedup_read_short(ntfs_inode *ni, const REPARSE_POINT *reparse,
 	u64 part_end;
 	s64 got;
 	size_t total;
-	int more_entries;
 	int res;
 	int i;
 
@@ -1322,7 +1367,6 @@ static int dedup_read_short(ntfs_inode *ni, const REPARSE_POINT *reparse,
 		reparse_entry_copy.part_begin_low = const_cpu_to_le32(0);
 		reparse_entry_copy.part_begin_high = const_cpu_to_le32(0);
 		previous_end = 0;
-		more_entries = 0;
 		do {
 			if ((u64)(offset + total) >= part_end) {
 				got = 0;	/* reading beyond the end */
@@ -1368,7 +1412,7 @@ static int dedup_read_short(ntfs_inode *ni, const REPARSE_POINT *reparse,
 #define DEDUP_ENTRY_CHUNK_BLOB	13
 #define DEDUP_ENTRY_GUID	12
 
-#define DEDUP103_MAX_ENTRIES	32
+#define DEDUP103_MAX_ENTRIES	1024
 
 struct dedup103_entries {
 	struct DEDUP_REPARSE_ENTRY ent[DEDUP103_MAX_ENTRIES];
@@ -1384,18 +1428,28 @@ static BOOL dedup103_outer_magic(le32 t)
 }
 
 /*
- *	Find n >= 8 such that crc32(rest, n) == want (chunk inner CRC).
+ *	Validate inner chunk payload length against ChunkOuterHeader CRC32.
+ *	Fast path uses ChunkHeader.Size (O(N)); falls back to prefix scan if needed.
  */
 
 static BOOL dedup103_crc_span(const u8 *rest, size_t restmax, le32 want,
 			size_t *out_len)
 {
 	size_t n;
-	le32 got;
+	le32 hdr_sz;
 
+	if (restmax >= 8) {
+		memcpy(&hdr_sz, rest, sizeof(le32));
+		if (le32_to_cpu(hdr_sz) >= 16) {
+			n = (size_t)le32_to_cpu(hdr_sz) - 8;
+			if (n >= 8 && n <= restmax && crc32(rest, (int)n) == want) {
+				*out_len = n;
+				return TRUE;
+			}
+		}
+	}
 	for (n = 8; n <= restmax; n++) {
-		got = crc32(rest, (int)n);
-		if (got == want) {
+		if (crc32(rest, (int)n) == want) {
 			*out_len = n;
 			return TRUE;
 		}
@@ -1431,7 +1485,6 @@ static void dedup103_walk_outer(const u8 *blob, size_t blob_len,
 	const u8 *rest;
 	size_t restmax;
 	size_t inner_len;
-	const u8 *inner;
 
 	if (depth > 12 || blob_len < 8)
 		return;
@@ -1445,8 +1498,7 @@ static void dedup103_walk_outer(const u8 *blob, size_t blob_len,
 		return;
 	if (inner_len < 8)
 		return;
-	inner = rest;
-	dedup103_walk_inner(inner, inner_len, ot, acc, depth + 1);
+	dedup103_walk_inner(rest, inner_len, ot, acc, depth + 1);
 }
 
 static void dedup103_walk_inner(const u8 *inner, size_t inner_len,
@@ -1466,19 +1518,38 @@ static void dedup103_walk_inner(const u8 *inner, size_t inner_len,
 
 	if (depth > 12 || inner_len < 8 || acc->n >= DEDUP103_MAX_ENTRIES)
 		return;
-	num_ent = le16_to_cpu(*(le16*)(inner + 6));
-	if (inner_len < 8)
-		return;
+	num_ent = le16_to_cpu(*(const le16*)(inner + 6));
 	p = inner + 8;
 	for (i = 0; i < (int)num_ent; i++) {
 		if ((size_t)(p - inner) + 8 > inner_len)
 			break;
-		typ = le16_to_cpu(*(le16*)p);
-		esz = le16_to_cpu(*(le16*)(p + 2));
-		off = le32_to_cpu(*(le32*)(p + 4));
+		typ = le16_to_cpu(*(const le16*)p);
+		esz = le16_to_cpu(*(const le16*)(p + 2));
+		off = le32_to_cpu(*(const le32*)(p + 4));
 		p += 8;
 		if (typ != DEDUP_ENTRY_CHUNK_BLOB)
 			continue;
+		/*
+		 * Files > 1 GiB store an array of N * 64-byte DEDUP_REPARSE_ENTRY
+		 * records (one per 1 GiB partition) in a single DdRp ChunkBlob.
+		 */
+		if (le32_to_cpu(outer_type) == 0x70526444
+		    && esz >= sizeof(struct DEDUP_REPARSE_ENTRY)
+		    && (esz % sizeof(struct DEDUP_REPARSE_ENTRY)) == 0) {
+			if ((size_t)off >= 8
+			    && (size_t)(off - 8) + (size_t)esz <= inner_len) {
+				int cnt = (int)(esz / sizeof(struct DEDUP_REPARSE_ENTRY));
+				int k;
+				blob64 = inner + off - 8;
+				for (k = 0; k < cnt && acc->n < DEDUP103_MAX_ENTRIES; k++) {
+					dedup103_wire64_to_entry(
+						blob64 + (size_t)k * sizeof(struct DEDUP_REPARSE_ENTRY),
+						&acc->ent[acc->n]);
+					acc->n++;
+				}
+			}
+			continue;
+		}
 		aoff = off;
 		asz = esz;
 		if (aoff >= 8 && (aoff - 8) + 4 <= inner_len) {
@@ -1488,19 +1559,11 @@ static void dedup103_walk_inner(const u8 *inner, size_t inner_len,
 				asz += 8;
 			}
 		}
+		if (aoff > inner_len)
+			continue;
 		if (aoff + asz > inner_len)
 			asz = inner_len - aoff;
 		sub = inner + aoff;
-		if (le32_to_cpu(outer_type) == 0x70526444 && esz == 64) {
-			if ((size_t)off >= 8
-			    && (size_t)(off - 8) + 64 <= inner_len) {
-				blob64 = inner + off - 8;
-				dedup103_wire64_to_entry(blob64,
-					&acc->ent[acc->n]);
-				acc->n++;
-			}
-			continue;
-		}
 		if (asz >= 8) {
 			dedup103_get_le32(sub, &magic4);
 			if (dedup103_outer_magic(magic4))
@@ -1529,21 +1592,17 @@ static BOOL dedup103_scan_guid(const u8 *inner, size_t inner_len,
 
 	if (inner_len < 8)
 		return FALSE;
-	num_ent = le16_to_cpu(*(le16*)(inner + 6));
+	num_ent = le16_to_cpu(*(const le16*)(inner + 6));
 	p = inner + 8;
 	for (i = 0; i < (int)num_ent; i++) {
 		if ((size_t)(p - inner) + 8 > inner_len)
 			break;
-		typ = le16_to_cpu(*(le16*)p);
-		esz = le16_to_cpu(*(le16*)(p + 2));
-		off = le32_to_cpu(*(le32*)(p + 4));
+		typ = le16_to_cpu(*(const le16*)p);
+		esz = le16_to_cpu(*(const le16*)(p + 2));
+		off = le32_to_cpu(*(const le32*)(p + 4));
 		p += 8;
 		if (typ != DEDUP_ENTRY_GUID || esz != sizeof(GUID))
 			continue;
-		/*
-		 *	Like nested chunk blobs, GUID data offsets sometimes
-		 *	skip an 8-byte prefix (FeRp store GUID at off-8).
-		 */
 		if (off >= 8)
 			off -= 8;
 		if ((size_t)off + sizeof(GUID) > inner_len)
@@ -1556,8 +1615,8 @@ static BOOL dedup103_scan_guid(const u8 *inner, size_t inner_len,
 }
 
 /*
- *	Parse format 0x0103 reparse user buffer (chunked FeRp/...) and read
- *	via dedup_read_from_entry() (same chunk store as 0x0102).
+ *	Parse format 0x0103 reparse user buffer (chunked FeRp/RbRp/DdRp) and
+ *	read across one or more 1 GiB partition entries via dedup_read_from_entry().
  */
 
 static int dedup_read_0103(ntfs_inode *ni, const REPARSE_POINT *reparse,
@@ -1571,18 +1630,23 @@ static int dedup_read_0103(ntfs_inode *ni, const REPARSE_POINT *reparse,
 	const u8 *rest;
 	size_t restmax;
 	size_t inner_len;
-	struct dedup103_entries acc;
+	struct dedup103_entries *acc;
 	char guid[37];
+	size_t total;
+	s64 got;
+	int res;
 	int j;
+	int k;
 
-	memset(&acc, 0, sizeof(acc));
+	if (size == 0)
+		return 0;
+	if (offset < 0)
+		return -EINVAL;
 	pd = (const u8*)&reparse->reparse_data;
 	pdlen = le16_to_cpu(reparse->reparse_data_length);
 	if (pdlen < 12)
 		return -EINVAL;
 	p = pd + 4;
-	if (pdlen < 4 || pdlen - 4 < 8)
-		return -EINVAL;
 	dedup103_get_le32(p, &ot);
 	dedup103_get_le32(p + 4, &oc);
 	if (!dedup103_outer_magic(ot))
@@ -1595,15 +1659,61 @@ static int dedup_read_0103(ntfs_inode *ni, const REPARSE_POINT *reparse,
 		return -EIO;
 	for (j = 0; guid[j]; j++)
 		guid[j] = toupper((unsigned char)guid[j]);
-	dedup103_walk_inner(rest, inner_len, ot, &acc, 0);
-	if (acc.n != 1) {
-		ntfs_log_error("dedup 0x103: expected 1 data entry, got %d\n",
-				acc.n);
-		if (acc.n < 1)
-			return -EOPNOTSUPP;
+	acc = (struct dedup103_entries*)ntfs_calloc(sizeof(*acc));
+	if (!acc)
+		return -ENOMEM;
+	dedup103_walk_inner(rest, inner_len, ot, acc, 0);
+	if (acc->n < 1) {
+		ntfs_log_error("dedup 0x103: expected >= 1 data entry, got %d\n",
+				acc->n);
+		free(acc);
+		return -EOPNOTSUPP;
 	}
-	return (int)dedup_read_from_entry(ni, guid, &acc.ent[0], buf, size,
-			offset);
+	res = 0;
+	total = 0;
+	do {
+		u64 cur_off = (u64)offset + total;
+		u64 previous_end = 0;
+		u64 part_begin = 0;
+		u64 part_end = 0;
+
+		for (k = 0; k < acc->n; k++) {
+			part_end = mergele64(acc->ent[k].part_end_high,
+					acc->ent[k].part_end_low);
+			if (cur_off < part_end)
+				break;
+			previous_end = part_end;
+		}
+		if (k >= acc->n) {
+			got = 0;
+		} else {
+			part_begin = mergele64(acc->ent[k].part_begin_high,
+					acc->ent[k].part_begin_low);
+			if (part_begin != previous_end) {
+				ntfs_log_error("There is a gap between 0x%llx and 0x%llx in file %lld\n",
+					(long long)previous_end,
+					(long long)part_begin,
+					(long long)ni->mft_no);
+				got = -EOPNOTSUPP;
+			} else {
+				size_t req_size = size - total;
+				if ((u64)req_size > (part_end - cur_off))
+					req_size = (size_t)(part_end - cur_off);
+				got = dedup_read_from_entry(ni, guid,
+					&acc->ent[k],
+					buf + total, req_size,
+					(off_t)cur_off);
+			}
+		}
+		if (got > 0) {
+			total += (size_t)got;
+			res = (int)total;
+		} else if (!total) {
+			res = (int)got;
+		}
+	} while ((got > 0) && (total < size));
+	free(acc);
+	return res;
 }
 
 /*

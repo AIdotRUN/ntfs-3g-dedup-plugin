@@ -1,4 +1,4 @@
-AC_INIT([ntfs-3g-deduplication], [1.2.4], [jean-pierre.andre@wanadoo.fr])
+AC_INIT([ntfs-3g-deduplication], [1.2.7], [jean-pierre.andre@wanadoo.fr])
 
 AC_CONFIG_SRCDIR([src/dedup.c])
 AC_CONFIG_MACRO_DIR([m4])
@@ -45,5 +45,11 @@ PKG_CHECK_MODULES(
     ]
 )
 FUSE_LIB_PATH=`$PKG_CONFIG --libs-only-L fuse | sed -e 's,/[/]*,/,g' -e 's,[ ]*$,,'`
+
+AC_ARG_ENABLE([dotnet],
+    [AS_HELP_STRING([--enable-dotnet], [Enable experimental .NET ManagedDedup host (default: no)])],
+    [enable_dotnet=$enableval],
+    [enable_dotnet=no])
+AM_CONDITIONAL([ENABLE_DOTNET], [test "x$enable_dotnet" = "xyes"])
 
 AC_OUTPUT
